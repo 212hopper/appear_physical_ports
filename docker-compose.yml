@@ -1,0 +1,26 @@
+version: '3.8'
+
+services:
+  appear-physical-ports:
+    image: hopper212/appear_physical_ports:latest
+    container_name: appear-physical-ports
+    restart: unless-stopped
+    environment:
+      # SQL Server credentials
+      - SQL_SERVER=10.145.148.31
+      - SQL_PORT=30001
+      - SQL_DATABASE=master
+      - SQL_USERNAME=sa
+      - SQL_PASSWORD=daznTXE123!
+      # Appear device credentials
+      - APPEAR_USERNAME=admin
+      - APPEAR_PASSWORD=admin
+      - APPEAR_PASSWORD_ALT=
+      # Application settings
+      - POLL_INTERVAL=28800
+      - TZ=Europe/London
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
