@@ -4,7 +4,7 @@ import urllib3
 import os
 import sys
 import logging
-from datetime import datetime
+from datetime import datetime, timezone
 import time
 import pyodbc
 import math
@@ -20,12 +20,42 @@ logger = logging.getLogger(__name__)
 # Remove insecure request warnings
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
-# Configuration from environment variables
-SQL_SERVER = os.environ.get('SQL_SERVER')
-SQL_DATABASE = os.environ.get('SQL_DATABASE')
-SQL_USERNAME = os.environ.get('SQL_USERNAME')
+# === SQL SERVER CONFIG (AppearTV user database; never master, never sa) ===
+FORBIDDEN_SQL_DATABASES = frozenset({"master", "model", "msdb", "tempdb"})
+
+
+def normalize_sql_server(server):
+    """ODBC/SQL Server uses a comma before the port (host,port), not a colon."""
+    if not server:
+        return server
+    server = server.strip()
+    if server.count(":") == 1:
+        host, port = server.rsplit(":", 1)
+        if port.isdigit():
+            rewritten = f"{host},{port}"
+            logger.warning(f"SQL_SERVER used colon before port; rewriting to {rewritten}")
+            return rewritten
+    return server
+
+
+SQL_SERVER = normalize_sql_server(os.environ.get('SQL_SERVER'))
+SQL_DATABASE = (os.environ.get('SQL_DATABASE') or '').strip()
+SQL_USERNAME = (os.environ.get('SQL_USERNAME') or '').strip()
 SQL_PASSWORD = os.environ.get('SQL_PASSWORD')
-SQL_PORT = os.environ.get('SQL_PORT', '1433')
+
+if not SQL_SERVER or not SQL_DATABASE or not SQL_USERNAME or not SQL_PASSWORD:
+    logger.error("SQL_SERVER, SQL_DATABASE, SQL_USERNAME, and SQL_PASSWORD environment variables are required")
+    sys.exit(1)
+
+if SQL_DATABASE.lower() in FORBIDDEN_SQL_DATABASES:
+    logger.error(
+        f"SQL_DATABASE={SQL_DATABASE!r} is a system database. Use AppearTV (a user database), not master."
+    )
+    sys.exit(1)
+
+if SQL_USERNAME.lower() == "sa":
+    logger.error("SQL_USERNAME must not be sa. Use appeartv_sql (db_owner of AppearTV only).")
+    sys.exit(1)
 
 POLL_INTERVAL = int(os.environ.get('POLL_INTERVAL', 300))
 
@@ -37,17 +67,36 @@ def truncate(value, max_length):
     return str(value)[:max_length]
 
 
-def get_db_connection():
-    """Create and return a SQL Server database connection."""
-    connection_string = (
-        f"DRIVER={{ODBC Driver 18 for SQL Server}};"
-        f"SERVER={SQL_SERVER},{SQL_PORT};"
-        f"DATABASE={SQL_DATABASE};"
+def utc_now_datetime2():
+    """Naive UTC datetime2(0) for AppearTV.dbo.appear_physical_ports.timestamp."""
+    return datetime.now(timezone.utc).replace(tzinfo=None, microsecond=0)
+
+
+def build_connection_string():
+    return (
+        "Driver={ODBC Driver 18 for SQL Server};"
+        f"Server={SQL_SERVER};"
+        f"Database={SQL_DATABASE};"
         f"UID={SQL_USERNAME};"
         f"PWD={SQL_PASSWORD};"
-        f"TrustServerCertificate=yes;"
+        "Encrypt=yes;"
+        "TrustServerCertificate=yes;"
     )
-    return pyodbc.connect(connection_string)
+
+
+def get_db_connection():
+    """Create and return a SQL Server connection to AppearTV as appeartv_sql."""
+    conn = pyodbc.connect(build_connection_string())
+    cursor = conn.cursor()
+    cursor.execute("SELECT DB_NAME(), SUSER_SNAME()")
+    db_name, login_name = cursor.fetchone()
+    if (db_name or "").lower() in FORBIDDEN_SQL_DATABASES or (login_name or "").lower() == "sa":
+        conn.close()
+        raise Exception(
+            f"Refusing session in system database or as sa "
+            f"(database={db_name!r}, login={login_name!r}). Connect to AppearTV as appeartv_sql."
+        )
+    return conn
 
 
 def test_db_connection():
@@ -267,7 +316,7 @@ def export_x20_data(device_name, x20_ip, slot_number_hex, slot_number_int, usern
                                             "SFP_TX_Power": sfp_tx_power,
                                             "SFP_RX_Power": sfp_rx_power,
                                             "UUID": uuid,
-                                            "Timestamp": datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S"),
+                                            "Timestamp": utc_now_datetime2(),
                                             "Device_Slot_Checkmk": f"{device_name} Slot {slot_number_int} {interface_number}"
                                         }
                                         json_rows.append(x20_json_data_raw)
@@ -324,7 +373,7 @@ def export_x20_data(device_name, x20_ip, slot_number_hex, slot_number_int, usern
                                         "SFP_TX_Power": "N/A",
                                         "SFP_RX_Power": "N/A",
                                         "UUID": uuid,
-                                        "Timestamp": datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S"),
+                                        "Timestamp": utc_now_datetime2(),
                                         "Device_Slot_Checkmk": f"{device_name} Slot {slot_number_int} {interface_number}"
                                     }
                                     json_rows.append(x20_json_data_raw)
@@ -360,35 +409,35 @@ def bulk_upsert_physical_ports(cursor, rows):
             DROP TABLE #staging_physical_ports;
         
         CREATE TABLE #staging_physical_ports (
-            uuid NVARCHAR(200),
+            uuid NVARCHAR(100),
             chassis_ip NVARCHAR(15),
             device_name NVARCHAR(255),
             card_slot NVARCHAR(50),
-            interface_number NVARCHAR(50),
-            interface_label NVARCHAR(255),
+            interface_number NVARCHAR(20),
+            interface_label NVARCHAR(100),
             interface_port NVARCHAR(50),
             interface_port_id NVARCHAR(100),
             vlan_port_id NVARCHAR(100),
-            vlan_label NVARCHAR(255),
-            vlan_number NVARCHAR(50),
-            vlan_ssm NVARCHAR(50),
-            vlan_ssm_gateway NVARCHAR(50),
-            vlan_id NVARCHAR(100),
+            vlan_label NVARCHAR(100),
+            vlan_number NVARCHAR(10),
+            vlan_ssm NVARCHAR(15),
+            vlan_ssm_gateway NVARCHAR(15),
+            vlan_id NVARCHAR(36),
             mac_id NVARCHAR(100),
-            mac_address NVARCHAR(50),
+            mac_address NVARCHAR(17),
             sfp_id NVARCHAR(100),
             sfp_transceiver NVARCHAR(100),
             sfp_br_nominal NVARCHAR(50),
             sfp_vendor_name NVARCHAR(100),
             sfp_vendor_pn NVARCHAR(100),
-            sfp_wavelength NVARCHAR(50),
+            sfp_wavelength NVARCHAR(20),
             sfp_vendor_sn NVARCHAR(100),
-            sfp_temp NVARCHAR(50),
-            sfp_vcc NVARCHAR(50),
-            sfp_tx_power NVARCHAR(50),
-            sfp_rx_power NVARCHAR(50),
-            timestamp NVARCHAR(25),
-            device_slot_checkmk NVARCHAR(255)
+            sfp_temp NVARCHAR(20),
+            sfp_vcc NVARCHAR(20),
+            sfp_tx_power NVARCHAR(20),
+            sfp_rx_power NVARCHAR(20),
+            timestamp datetime2(0),
+            device_slot_checkmk NVARCHAR(100)
         );
     """)
     
@@ -410,7 +459,7 @@ def bulk_upsert_physical_ports(cursor, rows):
     
     # Merge (upsert) from staging to main table
     cursor.execute("""
-        MERGE INTO appear_physical_ports AS target
+        MERGE dbo.appear_physical_ports WITH (HOLDLOCK) AS target
         USING #staging_physical_ports AS source
         ON target.uuid = source.uuid
         WHEN MATCHED THEN
@@ -480,13 +529,13 @@ def run_physical_ports_collection():
         
         # Fetch chassis list with device-specific credentials and card slots
         cursor.execute("""
-            SELECT chassis_name, chassis_ip, chassis_username, chassis_password, card_slots 
-            FROM appear_chassis_list
+            SELECT chassis_name, chassis_ip, chassis_username, chassis_password, card_slots
+            FROM dbo.appear_chassis_list
         """)
         chassis_list = cursor.fetchall()
         
         if not chassis_list:
-            logger.warning("No chassis found in appear_chassis_list table. Add devices to monitor.")
+            logger.warning("No chassis found in dbo.appear_chassis_list. Add devices to monitor.")
             conn.close()
             return False
         
@@ -516,35 +565,35 @@ def run_physical_ports_collection():
                     # Convert to tuple format for database insertion
                     for row in rows:
                         db_row = (
-                            truncate(row['UUID'], 200),
+                            truncate(row['UUID'], 100),
                             truncate(row['Chassis_IP'], 15),
                             truncate(row['Device_Name'], 255),
                             truncate(str(row['Card_Slot']), 50),
-                            truncate(row['Interface_Number'], 50),
-                            truncate(row['Interface_Label'], 255),
+                            truncate(row['Interface_Number'], 20),
+                            truncate(row['Interface_Label'], 100),
                             truncate(row['Interface_Port'], 50),
                             truncate(row['Interface_Port_ID'], 100),
                             truncate(row['VLAN_Port_ID'], 100),
-                            truncate(row['VLAN_Label'], 255),
-                            truncate(str(row['VLAN_Number']), 50),
-                            truncate(row['VLAN_SSM'], 50),
-                            truncate(row['VLAN_SSM_Gateway'], 50),
-                            truncate(row['VLAN_ID'], 100),
+                            truncate(row['VLAN_Label'], 100),
+                            truncate(str(row['VLAN_Number']), 10),
+                            truncate(row['VLAN_SSM'], 15),
+                            truncate(row['VLAN_SSM_Gateway'], 15),
+                            truncate(row['VLAN_ID'], 36),
                             truncate(row['MAC_ID'], 100),
-                            truncate(row['MAC_Address'], 50),
+                            truncate(row['MAC_Address'], 17),
                             truncate(row['SFP_ID'], 100),
                             truncate(row['SFP_Transceiver'], 100),
                             truncate(str(row['SFP_BR_Nominal']), 50),
                             truncate(row['SFP_Vendor_Name'], 100),
                             truncate(row['SFP_Vendor_PN'], 100),
-                            truncate(str(row['SFP_Wavelength']), 50),
+                            truncate(str(row['SFP_Wavelength']), 20),
                             truncate(row['SFP_Vendor_SN'], 100),
-                            truncate(str(row['SFP_Temp']), 50),
-                            truncate(str(row['SFP_VCC']), 50),
-                            truncate(row['SFP_TX_Power'], 50),
-                            truncate(row['SFP_RX_Power'], 50),
-                            truncate(row['Timestamp'], 25),
-                            truncate(row['Device_Slot_Checkmk'], 255)
+                            truncate(str(row['SFP_Temp']), 20),
+                            truncate(str(row['SFP_VCC']), 20),
+                            truncate(row['SFP_TX_Power'], 20),
+                            truncate(row['SFP_RX_Power'], 20),
+                            row['Timestamp'],
+                            truncate(row['Device_Slot_Checkmk'], 100)
                         )
                         all_rows.append(db_row)
                     
@@ -575,24 +624,9 @@ def main():
     logger.info("Appear Physical Ports Collector Starting")
     logger.info("=" * 50)
     
-    missing_vars = []
-    if not SQL_SERVER:
-        missing_vars.append("SQL_SERVER")
-    if not SQL_DATABASE:
-        missing_vars.append("SQL_DATABASE")
-    if not SQL_USERNAME:
-        missing_vars.append("SQL_USERNAME")
-    if not SQL_PASSWORD:
-        missing_vars.append("SQL_PASSWORD")
-    
-    if missing_vars:
-        logger.error(f"Missing required environment variables: {', '.join(missing_vars)}")
-        sys.exit(1)
-    
-    logger.info(f"SQL Server: {SQL_SERVER}:{SQL_PORT}")
-    logger.info(f"Database: {SQL_DATABASE}")
+    logger.info(f"SQL Server: {SQL_SERVER}/{SQL_DATABASE} (login {SQL_USERNAME})")
     logger.info(f"Poll interval: {POLL_INTERVAL} seconds")
-    logger.info("Using device-specific credentials from appear_chassis_list table")
+    logger.info("Using device-specific credentials from dbo.appear_chassis_list")
     
     if not test_db_connection():
         logger.error("Failed to connect to database. Exiting.")

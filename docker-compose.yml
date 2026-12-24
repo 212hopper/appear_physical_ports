@@ -2,23 +2,18 @@ version: '3.8'
 
 services:
   appear-physical-ports:
-    image: hopper212/appear_physical_ports:latest
+    build: .
     container_name: appear-physical-ports
     restart: unless-stopped
     environment:
-      # SQL Server credentials
-      - SQL_SERVER=10.145.148.31
-      - SQL_PORT=30001
-      - SQL_DATABASE=master
-      - SQL_USERNAME=sa
-      - SQL_PASSWORD=daznTXE123!
-      # Appear device credentials
-      - APPEAR_USERNAME=admin
-      - APPEAR_PASSWORD=admin
-      - APPEAR_PASSWORD_ALT=
-      # Application settings
-      - POLL_INTERVAL=28800
-      - TZ=Europe/London
+      PYTHONUNBUFFERED: "1"
+      # AppearTV SQL Server — user database AppearTV, login appeartv_sql. Never master. Never sa.
+      SQL_SERVER: ${SQL_SERVER:-10.30.34.1,30001}
+      SQL_DATABASE: ${SQL_DATABASE:-AppearTV}
+      SQL_USERNAME: ${SQL_USERNAME:-appeartv_sql}
+      SQL_PASSWORD: ${SQL_PASSWORD}
+      POLL_INTERVAL: ${POLL_INTERVAL:-28800}
+      TZ: ${TZ:-Europe/London}
     logging:
       driver: "json-file"
       options:
